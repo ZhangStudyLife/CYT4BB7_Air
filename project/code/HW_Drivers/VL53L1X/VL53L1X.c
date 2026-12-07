@@ -59,9 +59,9 @@ static uint8 s_vl53l1x_ack_status = 0U;
 /* 当前更新周期的距离寄存器 ACK 掩码 */
 static uint8 s_vl53l1x_ack_distance = 0U;
 /* 当前更新周期的四路状态寄存器缓存 */
-static uint8 s_vl53l1x_status_buf[VL53L1X_SENSOR_COUNT][2];
+static volatile uint8 s_vl53l1x_status_buf[VL53L1X_SENSOR_COUNT][2];
 /* 当前更新周期的四路距离寄存器缓存 */
-static uint8 s_vl53l1x_distance_buf[VL53L1X_SENSOR_COUNT][2];
+static volatile uint8 s_vl53l1x_distance_buf[VL53L1X_SENSOR_COUNT][2];
 /* 四路 TOF 的最新缓存数据 */
 static VL53L1X_data_struct s_vl53l1x_data =
 {
@@ -222,22 +222,6 @@ static uint8 VL53L1X_ReadFwStatus(soft_iic_info_struct *iic_obj)
 }
 
 /*
- * 函数功能：轻量同步延时。
- * 输入参数：
- *   delay：延时计数
- * 返回值：
- *   无
- */
-static void VL53L1X_SyncDelay(uint32 delay)
-{
-    volatile uint32 count = delay;
-
-    while (count--)
-    {
-    }
-}
-
-/*
  * 函数功能：同步设置指定 TOF 总线的 SCL 电平。
  * 输入参数：
  *   bus_mask：参与操作的 TOF 通道掩码
@@ -297,257 +281,135 @@ static void VL53L1X_SetAllSda(uint8 bus_mask, uint8 level)
     }
 }
 
-/*
- * 函数功能：同步设置指定 TOF 总线的 SDA 输入输出方向。
- * 输入参数：
- *   bus_mask：参与操作的 TOF 通道掩码
- *   dir：GPIO 方向
- *   mode：GPIO 模式
- * 返回值：
- *   无
- */
-static void VL53L1X_SetAllSdaDir(uint8 bus_mask, gpio_dir_enum dir, gpio_mode_enum mode)
-{
-    uint8 index = 0U;
+/* 定时器每 10 us 推进一个总线阶段，空闲时停止计数。 */
+#define VL53L1X_IIC_TICK_US  (10U)
 
-    for (index = 0U; index < VL53L1X_SENSOR_COUNT; index++)
-    {
-        if (0U != (bus_mask & (uint8)(1U << index)))
-        {
-            gpio_set_dir((gpio_pin_enum)s_vl53l1x_iic[index].sda_pin, dir, mode);
-        }
-    }
+typedef enum
+{
+    IIC_IDLE, IIC_START, IIC_START_LOW, IIC_SETUP, IIC_RISE, IIC_FALL,
+    IIC_RESTART_RELEASE, IIC_RESTART_HIGH, IIC_STOP_LOW, IIC_STOP_HIGH, IIC_STOP
+} VL53L1X_iic_phase;
+
+/* 主循环在定时器停止时提交事务，ISR 在 STOP 后归还结果。 */
+static volatile struct
+{
+    VL53L1X_iic_phase phase;
+    uint8 buses;
+    uint8 ack;
+    uint8 tx[4];             /* 写地址、寄存器高低字节、读地址或待写数据 */
+    uint8 rx_len;
+    uint8 byte_index;
+    uint8 bit_index;         /* 0..7 为数据位，8 为应答位 */
+    volatile uint8 (*rx)[2];          /* 指向本次读取使用的静态四路缓存 */
+} s_iic;
+
+/* ready 寄存器在两次主循环调用之间由定时器填充。 */
+static volatile uint8 s_ready_buf[VL53L1X_SENSOR_COUNT][2];
+
+/* 启动一次寄存器访问。buses 为通道掩码，reg 为寄存器地址，
+ * rx、len 指定读缓存和长度；len 为零时写入 value。无返回值。 */
+static void VL53L1X_StartTransfer(uint8 buses, uint16 reg, volatile uint8 (*rx)[2], uint8 len, uint8 value)
+{
+    s_iic.buses = buses;
+    s_iic.ack = buses;
+    s_iic.tx[0] = VL53L1X_IIC_ADDR << 1U;
+    s_iic.tx[1] = (uint8)(reg >> 8U);
+    s_iic.tx[2] = (uint8)reg;
+    s_iic.tx[3] = len ? (uint8)(s_iic.tx[0] | 1U) : value;
+    s_iic.rx = rx;
+    s_iic.rx_len = len;
+    s_iic.byte_index = 0U;
+    s_iic.bit_index = 0U;
+    s_iic.phase = IIC_START;
+    pit_enable(PIT_CH1);
 }
 
-/*
- * 函数功能：指定 TOF 总线同时发起 START。
- * 输入参数：
- *   bus_mask：参与操作的 TOF 通道掩码
- *   delay：时序延时参数
- * 返回值：
- *   无
- */
-static void VL53L1X_SyncStart(uint8 bus_mask, uint32 delay)
+/* PIT_CH1 中断推进一次 IIC 时序。无参数，无返回值。 */
+void VL53L1X_IicTick(void)
 {
-    VL53L1X_SetAllScl(bus_mask, 1U);
-    VL53L1X_SetAllSda(bus_mask, 1U);
+    uint8 buses = s_iic.buses;
+    uint8 byte = s_iic.byte_index;
+    uint8 bit = s_iic.bit_index;
+    uint8 level = 1U;
+    uint8 i;
 
-    VL53L1X_SyncDelay(delay);
-    VL53L1X_SetAllSda(bus_mask, 0U);
-    VL53L1X_SyncDelay(delay);
-    VL53L1X_SetAllScl(bus_mask, 0U);
-    VL53L1X_SyncDelay(delay);
-}
-
-/*
- * 函数功能：指定 TOF 总线同时发起 STOP。
- * 输入参数：
- *   bus_mask：参与操作的 TOF 通道掩码
- *   delay：时序延时参数
- * 返回值：
- *   无
- */
-static void VL53L1X_SyncStop(uint8 bus_mask, uint32 delay)
-{
-    VL53L1X_SetAllSda(bus_mask, 0U);
-    VL53L1X_SetAllScl(bus_mask, 0U);
-
-    VL53L1X_SyncDelay(delay);
-    VL53L1X_SetAllScl(bus_mask, 1U);
-    VL53L1X_SyncDelay(delay);
-    VL53L1X_SetAllSda(bus_mask, 1U);
-    VL53L1X_SyncDelay(delay);
-}
-
-/*
- * 函数功能：指定 TOF 总线同时发送同一个字节，并返回 ACK 掩码。
- * 输入参数：
- *   bus_mask：参与操作的 TOF 通道掩码
- *   data：待发送字节
- *   delay：时序延时参数
- * 返回值：
- *   ACK 掩码，bit0~bit3 对应 TOF1~TOF4
- */
-static uint8 VL53L1X_SyncSendByte(uint8 bus_mask, uint8 data, uint32 delay)
-{
-    uint8 index = 0U;
-    uint8 bit_mask = 0x80U;
-    uint8 ack_mask = 0U;
-
-    while (0U != bit_mask)
+    switch (s_iic.phase)
     {
-        if (0U != (data & bit_mask))
-        {
-            VL53L1X_SetAllSda(bus_mask, 1U);
-        }
-        else
-        {
-            VL53L1X_SetAllSda(bus_mask, 0U);
-        }
-
-        bit_mask >>= 1U;
-        VL53L1X_SyncDelay(delay / 2U);
-        VL53L1X_SetAllScl(bus_mask, 1U);
-        VL53L1X_SyncDelay(delay);
-        VL53L1X_SetAllScl(bus_mask, 0U);
-        VL53L1X_SyncDelay(delay / 2U);
-    }
-
-    VL53L1X_SetAllScl(bus_mask, 0U);
-    VL53L1X_SetAllSda(bus_mask, 1U);
-    VL53L1X_SetAllSdaDir(bus_mask, GPI, GPI_FLOATING_IN);
-    VL53L1X_SyncDelay(delay);
-
-    VL53L1X_SetAllScl(bus_mask, 1U);
-    VL53L1X_SyncDelay(delay);
-
-    for (index = 0U; index < VL53L1X_SENSOR_COUNT; index++)
-    {
-        if ((0U != (bus_mask & (uint8)(1U << index))) &&
-            (!gpio_get_level((gpio_pin_enum)s_vl53l1x_iic[index].sda_pin)))
-        {
-            ack_mask |= (uint8)(1U << index);
-        }
-    }
-
-    VL53L1X_SetAllScl(bus_mask, 0U);
-    VL53L1X_SetAllSdaDir(bus_mask, GPO, GPO_OPEN_DTAIN);
-    VL53L1X_SyncDelay(delay);
-
-    return ack_mask;
-}
-
-/*
- * 函数功能：指定 TOF 总线同时读取一个字节。
- * 输入参数：
- *   bus_mask：参与操作的 TOF 通道掩码
- *   out_data：输出数组，长度为 VL53L1X_SENSOR_COUNT
- *   nack：1 表示最后一个字节发送 NACK，0 表示发送 ACK
- *   delay：时序延时参数
- * 返回值：
- *   无
- */
-static void VL53L1X_SyncReadByte(uint8 bus_mask,
-                                 uint8 out_data[VL53L1X_SENSOR_COUNT],
-                                 uint8 nack,
-                                 uint32 delay)
-{
-    uint8 index = 0U;
-    uint8 bit_count = 8U;
-
-    for (index = 0U; index < VL53L1X_SENSOR_COUNT; index++)
-    {
-        out_data[index] = 0U;
-    }
-
-    VL53L1X_SetAllScl(bus_mask, 0U);
-    VL53L1X_SyncDelay(delay);
-    VL53L1X_SetAllSda(bus_mask, 1U);
-    VL53L1X_SetAllSdaDir(bus_mask, GPI, GPI_FLOATING_IN);
-
-    while (0U != bit_count--)
-    {
-        VL53L1X_SetAllScl(bus_mask, 0U);
-        VL53L1X_SyncDelay(delay);
-        VL53L1X_SetAllScl(bus_mask, 1U);
-        VL53L1X_SyncDelay(delay);
-        for (index = 0U; index < VL53L1X_SENSOR_COUNT; index++)
-        {
-            if (0U != (bus_mask & (uint8)(1U << index)))
+        case IIC_START:
+            VL53L1X_SetAllSda(buses, 0U);
+            s_iic.phase = IIC_START_LOW;
+            break;
+        case IIC_START_LOW:
+            VL53L1X_SetAllScl(buses, 0U);
+            s_iic.phase = IIC_SETUP;
+            break;
+        case IIC_SETUP:
+            /* 开漏输出写 1 即释放 SDA，允许从机发送数据或 ACK。 */
+            if (byte < 4U && bit < 8U)
+                level = s_iic.tx[byte] & (0x80U >> bit);
+            else if (byte >= 4U && bit == 8U)
+                level = (byte + 1U == 4U + s_iic.rx_len);
+            VL53L1X_SetAllSda(buses, level);
+            s_iic.phase = IIC_RISE;
+            break;
+        case IIC_RISE:
+            VL53L1X_SetAllScl(buses, 1U);
+            s_iic.phase = IIC_FALL;
+            break;
+        case IIC_FALL:
+            /* 在下降沿之前采样，各路独立累计 ACK 或拼接数据位。 */
+            if ((byte < 4U && bit == 8U) || (byte >= 4U && bit < 8U))
             {
-                out_data[index] = (uint8)((out_data[index] << 1U) |
-                    gpio_get_level((gpio_pin_enum)s_vl53l1x_iic[index].sda_pin));
+                for (i = 0U; i < VL53L1X_SENSOR_COUNT; i++)
+                {
+                    uint8 channel = (uint8)(1U << i);
+                    if ((buses & channel) == 0U) continue;
+                    level = gpio_get_level(s_vl53l1x_sda_pins[i]);
+                    if (byte >= 4U)
+                    {
+                        volatile uint8 *data = &s_iic.rx[i][byte - 4U];
+                        *data = (uint8)((*data << 1U) | level);
+                    }
+                    else if (level)
+                        s_iic.ack &= (uint8)~channel;
+                }
             }
-        }
+            VL53L1X_SetAllScl(buses, 0U);
+            s_iic.phase = IIC_SETUP;
+            if (++s_iic.bit_index == 9U)
+            {
+                s_iic.bit_index = 0U;
+                ++s_iic.byte_index;
+                if (s_iic.byte_index == 4U + s_iic.rx_len)
+                    s_iic.phase = IIC_STOP_LOW;
+                else if (s_iic.byte_index == 3U && s_iic.rx_len)
+                    s_iic.phase = IIC_RESTART_RELEASE;
+            }
+            break;
+        case IIC_RESTART_RELEASE:
+            VL53L1X_SetAllSda(buses, 1U);
+            s_iic.phase = IIC_RESTART_HIGH;
+            break;
+        case IIC_RESTART_HIGH:
+            VL53L1X_SetAllScl(buses, 1U);
+            s_iic.phase = IIC_START;
+            break;
+        case IIC_STOP_LOW:
+            VL53L1X_SetAllSda(buses, 0U);
+            s_iic.phase = IIC_STOP_HIGH;
+            break;
+        case IIC_STOP_HIGH:
+            VL53L1X_SetAllScl(buses, 1U);
+            s_iic.phase = IIC_STOP;
+            break;
+        case IIC_STOP:
+            VL53L1X_SetAllSda(buses, 1U);
+            pit_disable(PIT_CH1);
+            s_iic.phase = IIC_IDLE;
+            break;
+        case IIC_IDLE:
+            break;
     }
-
-    VL53L1X_SetAllScl(bus_mask, 0U);
-    VL53L1X_SetAllSdaDir(bus_mask, GPO, GPO_OPEN_DTAIN);
-    VL53L1X_SyncDelay(delay);
-
-    if (0U != nack)
-    {
-        VL53L1X_SetAllSda(bus_mask, 1U);
-    }
-    else
-    {
-        VL53L1X_SetAllSda(bus_mask, 0U);
-    }
-
-    VL53L1X_SyncDelay(delay);
-    VL53L1X_SetAllScl(bus_mask, 1U);
-    VL53L1X_SyncDelay(delay);
-    VL53L1X_SetAllScl(bus_mask, 0U);
-    VL53L1X_SetAllSda(bus_mask, 1U);
-}
-
-/*
- * 函数功能：四路 TOF 同时读取同一个寄存器块。
- * 输入参数：
- *   bus_mask：参与操作的 TOF 通道掩码
- *   reg_addr：16 位寄存器地址
- *   buf：输出缓冲区，第一维为四路 TOF
- *   len：读取字节数
- * 返回值：
- *   ACK 掩码，bit0~bit3 对应 TOF1~TOF4
- */
-static uint8 VL53L1X_SyncReadRegArray(uint8 bus_mask,
-                                      uint16 reg_addr,
-                                      uint8 buf[VL53L1X_SENSOR_COUNT][2],
-                                      uint32 len)
-{
-    uint32 index = 0U;
-    uint8 tof_index = 0U;
-    uint8 ack_mask = bus_mask;
-    uint8 read_byte[VL53L1X_SENSOR_COUNT];
-    uint8 write_addr = (uint8)(VL53L1X_IIC_ADDR << 1U);
-    uint8 read_addr = (uint8)((VL53L1X_IIC_ADDR << 1U) | 0x01U);
-
-    VL53L1X_SyncStart(bus_mask, VL53L1X_IIC_DELAY);
-    ack_mask &= VL53L1X_SyncSendByte(bus_mask, write_addr, VL53L1X_IIC_DELAY);
-    ack_mask &= VL53L1X_SyncSendByte(bus_mask, (uint8)(reg_addr >> 8U), VL53L1X_IIC_DELAY);
-    ack_mask &= VL53L1X_SyncSendByte(bus_mask, (uint8)(reg_addr & 0xFFU), VL53L1X_IIC_DELAY);
-    VL53L1X_SyncStart(bus_mask, VL53L1X_IIC_DELAY);
-    ack_mask &= VL53L1X_SyncSendByte(bus_mask, read_addr, VL53L1X_IIC_DELAY);
-
-    for (index = 0U; index < len; index++)
-    {
-        VL53L1X_SyncReadByte(bus_mask,
-                             read_byte,
-                             (index == (len - 1U)) ? 1U : 0U,
-                             VL53L1X_IIC_DELAY);
-        for (tof_index = 0U; tof_index < VL53L1X_SENSOR_COUNT; tof_index++)
-        {
-            buf[tof_index][index] = read_byte[tof_index];
-        }
-    }
-
-    VL53L1X_SyncStop(bus_mask, VL53L1X_IIC_DELAY);
-    return ack_mask;
-}
-
-/*
- * 函数功能：四路 TOF 同时写入同一个 8 位寄存器。
- * 输入参数：
- *   bus_mask：参与操作的 TOF 通道掩码
- *   reg_addr：16 位寄存器地址
- *   value：待写入的 8 位值
- * 返回值：
- *   ACK 掩码，bit0~bit3 对应 TOF1~TOF4
- */
-static uint8 VL53L1X_SyncWriteReg8(uint8 bus_mask, uint16 reg_addr, uint8 value)
-{
-    uint8 ack_mask = bus_mask;
-    uint8 write_addr = (uint8)(VL53L1X_IIC_ADDR << 1U);
-
-    VL53L1X_SyncStart(bus_mask, VL53L1X_IIC_DELAY);
-    ack_mask &= VL53L1X_SyncSendByte(bus_mask, write_addr, VL53L1X_IIC_DELAY);
-    ack_mask &= VL53L1X_SyncSendByte(bus_mask, (uint8)(reg_addr >> 8U), VL53L1X_IIC_DELAY);
-    ack_mask &= VL53L1X_SyncSendByte(bus_mask, (uint8)(reg_addr & 0xFFU), VL53L1X_IIC_DELAY);
-    ack_mask &= VL53L1X_SyncSendByte(bus_mask, value, VL53L1X_IIC_DELAY);
-    VL53L1X_SyncStop(bus_mask, VL53L1X_IIC_DELAY);
-
-    return ack_mask;
 }
 
 /*
@@ -668,6 +530,11 @@ void VL53L1X_Init(void)
 {
     uint8 index = 0U;
 
+    if (s_iic.phase != IIC_IDLE)
+    {
+        pit_disable(PIT_CH1);
+        s_iic.phase = IIC_IDLE;
+    }
     s_vl53l1x_init_mask = 0U;
     s_vl53l1x_state = VL53L1X_STATE_IDLE;
     s_vl53l1x_pending_ready_mask = 0U;
@@ -681,7 +548,16 @@ void VL53L1X_Init(void)
         s_vl53l1x_data.distance_mm[index] = VL53L1X_INVALID_DISTANCE_MM;
         s_vl53l1x_data.valid[index] = 0U;
         s_vl53l1x_ready_level[index] = 0U;
-        (void)VL53L1X_InitSingle(index);
+        if (VL53L1X_InitSingle(index))
+        {
+            VL53L1X_PinConfig(s_vl53l1x_scl_pins[index], s_vl53l1x_sda_pins[index]);
+        }
+    }
+    if (s_vl53l1x_init_mask)
+    {
+        pit_us_init(PIT_CH1, VL53L1X_IIC_TICK_US);
+        pit_disable(PIT_CH1);
+        pit_isr_flag_clear(PIT_CH1);
     }
 }
 
@@ -703,10 +579,11 @@ void VL53L1X_RequestUpdate(void)
     s_vl53l1x_ack_status = 0U;
     s_vl53l1x_ack_distance = 0U;
     s_vl53l1x_state = VL53L1X_STATE_READ_READY;
+    VL53L1X_StartTransfer(s_vl53l1x_init_mask, VL53L1X_REG_GPIO_STATUS, s_ready_buf, 1U, 0U);
 }
 
 /*
- * 函数功能：执行 VL53L1X 更新状态机的一个完整寄存器事务。
+ * 函数功能：处理已完成的 IIC 事务并推进更新，传输中立即返回。
  * 输入参数：
  *   无
  * 返回值：
@@ -719,64 +596,53 @@ void VL53L1X_TaskStep(void)
     uint8 ack_ready = 0U;
     uint8 ack_clear = 0U;
     uint8 publish_mask = 0U;
-    uint8 ready_buf[VL53L1X_SENSOR_COUNT][2] = {0U};
     uint16 raw_distance_mm = 0U;
     uint16 clipped_distance_mm = 0U;
+
+    if (s_iic.phase != IIC_IDLE) return;
 
     switch (s_vl53l1x_state)
     {
         case VL53L1X_STATE_READ_READY:
-            ack_ready = VL53L1X_SyncReadRegArray(s_vl53l1x_init_mask,
-                                                  VL53L1X_REG_GPIO_STATUS,
-                                                  ready_buf,
-                                                  1U);
+            ack_ready = s_iic.ack;
 
             for (index = 0U; index < VL53L1X_SENSOR_COUNT; index++)
             {
                 channel_mask = (uint8)(1U << index);
                 if ((0U != (ack_ready & channel_mask)) &&
-                    ((ready_buf[index][0] & VL53L1X_GPIO_READY_MASK) ==
+                    ((s_ready_buf[index][0] & VL53L1X_GPIO_READY_MASK) ==
                      s_vl53l1x_ready_level[index]))
                 {
                     s_vl53l1x_pending_ready_mask |= channel_mask;
                 }
             }
 
-            s_vl53l1x_state = (0U != s_vl53l1x_pending_ready_mask) ?
-                VL53L1X_STATE_READ_STATUS : VL53L1X_STATE_IDLE;
+            if (s_vl53l1x_pending_ready_mask == 0U)
+            {
+                s_vl53l1x_state = VL53L1X_STATE_IDLE;
+                break;
+            }
+            s_vl53l1x_state = VL53L1X_STATE_READ_STATUS;
+            VL53L1X_StartTransfer(s_vl53l1x_pending_ready_mask, VL53L1X_REG_RANGE_STATUS,
+                                  s_vl53l1x_status_buf, 1U, 0U);
             break;
 
         case VL53L1X_STATE_READ_STATUS:
-            for (index = 0U; index < VL53L1X_SENSOR_COUNT; index++)
-            {
-                s_vl53l1x_status_buf[index][0] = 0xFFU;
-            }
-            s_vl53l1x_ack_status =
-                VL53L1X_SyncReadRegArray(s_vl53l1x_pending_ready_mask,
-                                         VL53L1X_REG_RANGE_STATUS,
-                                         s_vl53l1x_status_buf,
-                                         1U);
+            s_vl53l1x_ack_status = s_iic.ack;
             s_vl53l1x_state = VL53L1X_STATE_READ_DISTANCE;
+            VL53L1X_StartTransfer(s_vl53l1x_pending_ready_mask, VL53L1X_REG_DISTANCE_MM,
+                                  s_vl53l1x_distance_buf, 2U, 0U);
             break;
 
         case VL53L1X_STATE_READ_DISTANCE:
-            for (index = 0U; index < VL53L1X_SENSOR_COUNT; index++)
-            {
-                s_vl53l1x_distance_buf[index][0] = 0xFFU;
-                s_vl53l1x_distance_buf[index][1] = 0xFFU;
-            }
-            s_vl53l1x_ack_distance =
-                VL53L1X_SyncReadRegArray(s_vl53l1x_pending_ready_mask,
-                                         VL53L1X_REG_DISTANCE_MM,
-                                         s_vl53l1x_distance_buf,
-                                         2U);
+            s_vl53l1x_ack_distance = s_iic.ack;
             s_vl53l1x_state = VL53L1X_STATE_CLEAR_PUBLISH;
+            VL53L1X_StartTransfer(s_vl53l1x_pending_ready_mask, VL53L1X_REG_INTERRUPT_CLEAR,
+                                  NULL, 0U, 1U);
             break;
 
         case VL53L1X_STATE_CLEAR_PUBLISH:
-            ack_clear = VL53L1X_SyncWriteReg8(s_vl53l1x_pending_ready_mask,
-                                               VL53L1X_REG_INTERRUPT_CLEAR,
-                                               0x01U);
+            ack_clear = s_iic.ack;
             publish_mask = (uint8)(s_vl53l1x_pending_ready_mask & ack_clear);
 
             if (0U != publish_mask)
@@ -827,7 +693,7 @@ void VL53L1X_TaskStep(void)
 }
 
 /*
- * 函数功能：同步完成一次四路 VL53L1X 更新，保留旧调用接口兼容性。
+ * 函数功能：在允许 PIT 中断的前台同步完成一次四路 VL53L1X 更新。
  * 输入参数：
  *   无
  * 返回值：

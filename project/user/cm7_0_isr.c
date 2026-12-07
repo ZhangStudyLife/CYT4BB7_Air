@@ -52,6 +52,7 @@
 ********************************************************************************************************************/
 
 #include "zf_common_headfile.h"
+#include "../code/HW_Drivers/VL53L1X/VL53L1X.h"
 #include "../code/HW_Drivers/Motor/small_driver_uart_control.h"
 
 extern volatile uint32 tick_1000us_cnt;
@@ -71,6 +72,7 @@ void pit0_ch0_isr()                     // 定时器通道 0 周期中断服务函数
 void pit0_ch1_isr()                     // 定时器通道 1 周期中断服务函数
 {
     pit_isr_flag_clear(PIT_CH1);
+    VL53L1X_IicTick();
 }
 
 void pit0_ch2_isr()                     // 定时器通道 2 周期中断服务函数

@@ -1056,8 +1056,8 @@ static void core0_run_slow_slot(uint8 slot)
     case 4U:
     case 6U:
     case 8U:
-        VL53L1X_RequestUpdate();
         VL53L1X_TaskStep();
+        VL53L1X_RequestUpdate();
         break;
 
     case 0U:

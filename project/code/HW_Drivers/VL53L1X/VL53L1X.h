@@ -68,7 +68,7 @@ void VL53L1X_Init(void);
 void VL53L1X_RequestUpdate(void);
 
 /*
- * 函数功能：执行 VL53L1X 更新状态机的一个完整寄存器事务。
+ * 函数功能：处理已完成的 IIC 事务并推进更新，传输中立即返回。
  * 输入参数：
  *   无
  * 返回值：
@@ -76,8 +76,11 @@ void VL53L1X_RequestUpdate(void);
  */
 void VL53L1X_TaskStep(void);
 
+/* PIT_CH1 中断推进一次 IIC 时序。无参数，无返回值。 */
+void VL53L1X_IicTick(void);
+
 /*
- * 函数功能：同步完成一次四路 VL53L1X 更新，保留旧调用接口兼容性。
+ * 函数功能：在允许 PIT 中断的前台同步完成一次四路 VL53L1X 更新。
  * 输入参数：
  *   无
  * 返回值：
